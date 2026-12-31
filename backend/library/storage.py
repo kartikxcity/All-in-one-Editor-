@@ -1,14 +1,4 @@
-"""Private object storage with short-lived signed download links.
-
-Two back-ends share one small interface:
-
-* ``local`` (default): files live outside the web root in ``PRIVATE_MEDIA_ROOT``
-  and are only reachable through Django-signed URLs that expire.
-* ``r2``: Cloudflare R2 private bucket, accessed via the S3 API. Download links
-  are S3 presigned URLs with the same expiry.
-
-No public bucket policy is needed for either option.
-"""
+"""Private local and R2 storage with session-protected, expiring Django links."""
 
 from __future__ import annotations
 
@@ -37,14 +27,6 @@ def _mime_for(key: str, fallback: str | None = None) -> str:
     if fallback:
         return fallback
     return mimetypes.guess_type(key)[0] or "application/octet-stream"
-
-
-def _content_disposition(disposition: str, filename: str) -> str:
-    """RFC 6266 header with an ASCII fallback and UTF-8 filename."""
-    mode = "attachment" if disposition == "attachment" else "inline"
-    ascii_name = filename.encode("ascii", "ignore").decode("ascii")
-    ascii_name = "".join(ch for ch in ascii_name if ch not in '"\\\r\n').strip() or "file"
-    return f"{mode}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"
 
 
 class LocalPrivateStorage:
@@ -87,14 +69,6 @@ class LocalPrivateStorage:
             os.remove(self._path(key))
         except FileNotFoundError:
             pass
-
-    def signed_url(self, *, file_id: int, key: str, content_type: str, filename: str, disposition: str, request) -> tuple[str, str]:
-        ttl = settings.FILE_LINK_TTL_SECONDS
-        token = signing.dumps({"f": file_id, "k": key, "d": disposition}, salt=BLOB_SALT)
-        path = reverse("blob") + "?token=" + quote(token, safe="")
-        url = request.build_absolute_uri(path) if request is not None else path
-        expires_at = (timezone.now() + timedelta(seconds=ttl)).isoformat()
-        return url, expires_at
 
 
 class R2Storage:
@@ -155,21 +129,6 @@ class R2Storage:
     def delete(self, key: str) -> None:
         self.client.delete_object(Bucket=self.bucket, Key=_validate_key(key))
 
-    def signed_url(self, *, file_id: int, key: str, content_type: str, filename: str, disposition: str, request) -> tuple[str, str]:
-        ttl = settings.FILE_LINK_TTL_SECONDS
-        url = self.client.generate_presigned_url(
-            "get_object",
-            Params={
-                "Bucket": self.bucket,
-                "Key": key,
-                "ResponseContentType": content_type,
-                "ResponseContentDisposition": _content_disposition(disposition, filename),
-            },
-            ExpiresIn=ttl,
-        )
-        expires_at = (timezone.now() + timedelta(seconds=ttl)).isoformat()
-        return url, expires_at
-
 
 _storage = None
 _lock = threading.Lock()
@@ -200,14 +159,11 @@ def reset_storage_cache() -> None:
 def signed_link(stored_file, request, disposition: str = "inline") -> dict:
     storage = get_storage()
     disposition = "attachment" if disposition == "attachment" else "inline"
-    url, expires_at = storage.signed_url(
-        file_id=stored_file.pk,
-        key=stored_file.storage_key,
-        content_type=stored_file.mime_type,
-        filename=stored_file.name,
-        disposition=disposition,
-        request=request,
-    )
+    ttl = settings.FILE_LINK_TTL_SECONDS
+    token = signing.dumps({"f": stored_file.pk, "k": stored_file.storage_key, "d": disposition}, salt=BLOB_SALT)
+    path = reverse("blob") + "?token=" + quote(token, safe="")
+    url = request.build_absolute_uri(path) if request is not None else path
+    expires_at = (timezone.now() + timedelta(seconds=ttl)).isoformat()
     return {
         "url": url,
         "expires_at": expires_at,

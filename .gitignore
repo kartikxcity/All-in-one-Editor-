@@ -1,5 +1,6 @@
 # Secrets and local data
 backend/.env
+backend/.venv/
 backend/db.sqlite3
 backend/db.sqlite3-journal
 backend/db.sqlite3-wal

@@ -3,35 +3,27 @@ from __future__ import annotations
 import io
 import logging
 import os
-import time
 import uuid
 import zipfile
 from urllib.parse import quote
 
 from django.conf import settings
-from django.contrib.auth import login, logout
-from django.contrib.auth.models import User
 from django.core import signing
-from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Count, Max, Sum
 from django.http import FileResponse, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
-from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_GET
 from rest_framework import status
 from rest_framework.decorators import (
     api_view,
-    authentication_classes,
     parser_classes,
-    permission_classes,
 )
 from django.core.files.uploadedfile import UploadedFile
 from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
-from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from .models import (
@@ -70,8 +62,8 @@ ALLOWED_EXTENSIONS_LABEL = ", ".join(sorted(ALLOWED_EXTENSIONS))
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def _next_position() -> int:
-    current = StoredFile.objects.aggregate(value=Max("position"))["value"]
+def _next_position(request) -> int:
+    current = StoredFile.objects.filter(owner=request.user).aggregate(value=Max("position"))["value"]
     return 0 if current is None else current + 1
 
 
@@ -80,9 +72,9 @@ def _new_key(ext: str = "") -> str:
     return f"files/{uuid.uuid4().hex}{clean}"
 
 
-def _unique_name(folder_id: int | None, desired: str) -> str:
+def _unique_name(request, folder_id: int | None, desired: str) -> str:
     desired = sanitize_filename(desired)
-    qs = StoredFile.objects.filter(folder_id=folder_id)
+    qs = StoredFile.objects.filter(owner=request.user, folder_id=folder_id)
     existing = {n.lower() for n in qs.values_list("name", flat=True)}
     if desired.lower() not in existing:
         return desired
@@ -95,33 +87,34 @@ def _unique_name(folder_id: int | None, desired: str) -> str:
         index += 1
 
 
-def _resolve_folder(raw) -> Folder | None:
+def _resolve_folder(request, raw) -> Folder | None:
     if raw in (None, "", "root", "0", 0, "all"):
         return None
     try:
         folder_id = int(raw)
     except (TypeError, ValueError) as exc:
         raise ValidationError({"folder": "Invalid folder."}) from exc
-    folder = Folder.objects.filter(pk=folder_id).first()
+    folder = Folder.objects.filter(owner=request.user, pk=folder_id).first()
     if folder is None:
         raise ValidationError({"folder": "That folder no longer exists."})
     return folder
 
 
-def _store_blob(name: str, kind: str, data: bytes, folder: Folder | None, mime_type: str | None = None) -> StoredFile:
+def _store_blob(request, name: str, kind: str, data: bytes, folder: Folder | None, mime_type: str | None = None) -> StoredFile:
     ext = extension_of(name)
     mime = mime_type or mime_for_name(name)
     key = _new_key(ext)
     get_storage().save(key, data, mime)
     try:
         return StoredFile.objects.create(
+            owner=request.user,
             folder=folder,
             name=name,
             kind=kind,
             mime_type=mime,
             size=len(data),
             storage_key=key,
-            position=_next_position(),
+            position=_next_position(request),
         )
     except Exception:
         try:
@@ -135,79 +128,14 @@ def _serialize(file: StoredFile) -> dict:
     return StoredFileSerializer(file).data
 
 
-def _client_ip(request) -> str:
-    forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.META.get("REMOTE_ADDR", "unknown")
-
-
 # ---------------------------------------------------------------------------
-# Authentication (single owner account)
-# ---------------------------------------------------------------------------
-@api_view(["GET"])
-@permission_classes([AllowAny])
-@ensure_csrf_cookie
-def auth_me(request):
-    return Response(
-        {
-            "authenticated": bool(request.user and request.user.is_authenticated),
-            "username": request.user.username if request.user.is_authenticated else None,
-            "storage_backend": settings.STORAGE_BACKEND,
-        }
-    )
-
-
-@api_view(["POST"])
-@permission_classes([AllowAny])
-@authentication_classes([])
-@ensure_csrf_cookie
-def auth_login(request):
-    password = request.data.get("password")
-    if not isinstance(password, str) or not password:
-        return Response({"detail": "Enter your password."}, status=status.HTTP_400_BAD_REQUEST)
-
-    throttle_key = f"login-failures:{_client_ip(request)}"
-    failures = cache.get(throttle_key, 0)
-    if failures >= 8:
-        return Response(
-            {"detail": "Too many attempts. Wait a few minutes and try again."},
-            status=status.HTTP_429_TOO_MANY_REQUESTS,
-        )
-
-    owner = User.objects.filter(username=settings.OWNER_USERNAME).first()
-    if owner is None:
-        return Response(
-            {
-                "detail": "The owner account is not set up yet. Run: python manage.py setup_owner --password \"your-password\""
-            },
-            status=status.HTTP_503_SERVICE_UNAVAILABLE,
-        )
-
-    if not owner.is_active or not owner.check_password(password):
-        cache.set(throttle_key, failures + 1, timeout=300)
-        time.sleep(0.35)
-        return Response({"detail": "Incorrect password. Try again."}, status=status.HTTP_401_UNAUTHORIZED)
-
-    cache.delete(throttle_key)
-    login(request, owner)
-    owner.last_login = timezone.now()
-    owner.save(update_fields=["last_login"])
-    return Response({"authenticated": True, "username": owner.username})
-
-
-@api_view(["POST"])
-def auth_logout(request):
-    logout(request)
-    return Response({"ok": True})
-
-
-# ---------------------------------------------------------------------------
-# Signed blob delivery (local private storage)
+# Private downloads require a valid short-lived link and the file owner's session
 # ---------------------------------------------------------------------------
 @require_GET
 @never_cache
 def blob_view(request):
+    if not request.user.is_authenticated:
+        return JsonResponse({"detail": "Sign in to download this file."}, status=403)
     token = request.GET.get("token", "")
     try:
         payload = signing.loads(token, salt=BLOB_SALT, max_age=settings.FILE_LINK_TTL_SECONDS)
@@ -216,7 +144,7 @@ def blob_view(request):
     except signing.BadSignature:
         return JsonResponse({"detail": "This download link is invalid."}, status=403)
 
-    file = StoredFile.objects.filter(pk=payload.get("f"), storage_key=payload.get("k")).first()
+    file = StoredFile.objects.filter(owner=request.user, pk=payload.get("f"), storage_key=payload.get("k")).first()
     if file is None:
         return JsonResponse({"detail": "File not found."}, status=404)
     try:
@@ -242,27 +170,27 @@ def blob_view(request):
 @api_view(["GET", "POST"])
 def folder_list_create(request):
     if request.method == "GET":
-        folders = Folder.objects.annotate(_file_count=Count("files")).order_by("position", "id")
+        folders = Folder.objects.filter(owner=request.user).annotate(_file_count=Count("files")).order_by("position", "id")
         return Response(FolderSerializer(folders, many=True).data)
 
-    serializer = FolderSerializer(data=request.data)
+    serializer = FolderSerializer(data=request.data, context={"request": request})
     serializer.is_valid(raise_exception=True)
-    position = Folder.objects.aggregate(value=Max("position"))["value"]
-    folder = serializer.save(position=0 if position is None else position + 1)
+    position = Folder.objects.filter(owner=request.user).aggregate(value=Max("position"))["value"]
+    folder = serializer.save(owner=request.user, position=0 if position is None else position + 1)
     return Response(FolderSerializer(folder).data, status=status.HTTP_201_CREATED)
 
 
 @api_view(["PATCH", "DELETE"])
 def folder_detail(request, pk: int):
-    folder = get_object_or_404(Folder, pk=pk)
+    folder = get_object_or_404(Folder.objects.filter(owner=request.user), pk=pk)
     if request.method == "PATCH":
-        serializer = FolderSerializer(folder, data=request.data, partial=True)
+        serializer = FolderSerializer(folder, data=request.data, partial=True, context={"request": request})
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(serializer.data)
 
     with transaction.atomic():
-        StoredFile.objects.filter(folder=folder).update(folder=None, updated_at=timezone.now())
+        StoredFile.objects.filter(owner=request.user, folder=folder).update(folder=None, updated_at=timezone.now())
         folder.delete()
     return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -272,7 +200,7 @@ def folder_detail(request, pk: int):
 # ---------------------------------------------------------------------------
 @api_view(["GET"])
 def file_list(request):
-    qs = StoredFile.objects.select_related("folder")
+    qs = StoredFile.objects.filter(owner=request.user).select_related("folder")
     search = (request.query_params.get("search") or "").strip()
     folder_param = request.query_params.get("folder")
     kind = (request.query_params.get("kind") or "").strip()
@@ -302,7 +230,7 @@ def file_upload(request):
     if not uploads:
         return Response({"detail": "No files were included."}, status=status.HTTP_400_BAD_REQUEST)
 
-    folder = _resolve_folder(request.data.get("folder"))
+    folder = _resolve_folder(request, request.data.get("folder"))
 
     prepared: list[tuple[str, str, str, UploadedFile]] = []
     errors: list[str] = []
@@ -329,10 +257,10 @@ def file_upload(request):
                 raise ValidationError(
                     {"detail": f"{name}: larger than the {settings.MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit."}
                 )
-            final_name = _unique_name(folder.pk if folder else None, name)
+            final_name = _unique_name(request, folder.pk if folder else None, name)
             if len(data) == 0 and kind in {KIND_PDF, KIND_IMAGE, KIND_DOC}:
                 raise ValidationError({"detail": f"{name} is empty and cannot be opened."})
-            created.append(_store_blob(final_name, kind, data, folder, mime_type=mime))
+            created.append(_store_blob(request, final_name, kind, data, folder, mime_type=mime))
     except ValidationError:
         for item in created:
             try:
@@ -370,8 +298,8 @@ def file_create(request):
     if kind not in {KIND_DOC, KIND_TEXT}:
         raise ValidationError({"name": "Only Word (.docx), Markdown (.md), and text (.txt) files can be created."})
 
-    folder = _resolve_folder(request.data.get("folder"))
-    final_name = _unique_name(folder.pk if folder else None, name)
+    folder = _resolve_folder(request, request.data.get("folder"))
+    final_name = _unique_name(request, folder.pk if folder else None, name)
 
     if kind == KIND_DOC:
         html_content = request.data.get("html")
@@ -394,13 +322,13 @@ def file_create(request):
         data = text_content.encode("utf-8")
         mime = mime_for_name(final_name)
 
-    created = _store_blob(final_name, kind, data, folder, mime_type=mime)
+    created = _store_blob(request, final_name, kind, data, folder, mime_type=mime)
     return Response(_serialize(created), status=status.HTTP_201_CREATED)
 
 
 @api_view(["GET", "PATCH", "DELETE"])
 def file_detail(request, pk: int):
-    file = get_object_or_404(StoredFile.objects.select_related("folder"), pk=pk)
+    file = get_object_or_404(StoredFile.objects.filter(owner=request.user).select_related("folder"), pk=pk)
 
     if request.method == "GET":
         return Response(_serialize(file))
@@ -427,11 +355,11 @@ def file_detail(request, pk: int):
             changed_fields += ["name", "mime_type"]
 
         if "folder" in data:
-            folder = _resolve_folder(data.get("folder"))
+            folder = _resolve_folder(request, data.get("folder"))
             new_folder_id = folder.pk if folder else None
             if file.folder_id != new_folder_id:
                 file.folder = folder
-                file.position = _next_position()
+                file.position = _next_position(request)
                 changed_fields += ["folder", "position"]
 
         if "position" in data:
@@ -449,7 +377,7 @@ def file_detail(request, pk: int):
         if "updated_at" not in changed_fields:
             changed_fields.append("updated_at")
         file.save(update_fields=changed_fields)
-        file = get_object_or_404(StoredFile.objects.select_related("folder"), pk=file.pk)
+        file = get_object_or_404(StoredFile.objects.filter(owner=request.user).select_related("folder"), pk=file.pk)
         return Response(_serialize(file))
 
     # DELETE
@@ -473,12 +401,12 @@ def file_reorder(request):
         ids = [int(x) for x in ordered_ids]
     except (TypeError, ValueError) as exc:
         raise ValidationError({"ordered_ids": "Invalid ordering."}) from exc
-    existing = StoredFile.objects.filter(pk__in=ids).count()
+    existing = StoredFile.objects.filter(owner=request.user, pk__in=ids).count()
     if existing != len(ids):
         raise ValidationError({"ordered_ids": "One or more files no longer exist."})
     with transaction.atomic():
         for position, file_id in enumerate(ids):
-            StoredFile.objects.filter(pk=file_id).update(position=position)
+            StoredFile.objects.filter(owner=request.user, pk=file_id).update(position=position)
     return Response({"ok": True, "count": len(ids)})
 
 
@@ -487,11 +415,11 @@ def files_archive(request):
     """Download a folder (or the whole library) as a ZIP with real file bytes."""
     folder_param = (request.query_params.get("folder") or "all").strip()
     if folder_param == "all":
-        files = list(StoredFile.objects.select_related("folder").order_by("folder_id", "position", "id"))
+        files = list(StoredFile.objects.filter(owner=request.user).select_related("folder").order_by("folder_id", "position", "id"))
         archive_name = "All-in-one-editor-files.zip"
         use_folders = True
     elif folder_param == "root":
-        files = list(StoredFile.objects.select_related("folder").filter(folder__isnull=True).order_by("position", "id"))
+        files = list(StoredFile.objects.filter(owner=request.user).select_related("folder").filter(folder__isnull=True).order_by("position", "id"))
         archive_name = "Unfiled.zip"
         use_folders = False
     else:
@@ -499,8 +427,8 @@ def files_archive(request):
             folder_id = int(folder_param)
         except ValueError as exc:
             raise ValidationError({"folder": "Invalid folder."}) from exc
-        folder = get_object_or_404(Folder, pk=folder_id)
-        files = list(StoredFile.objects.select_related("folder").filter(folder=folder).order_by("position", "id"))
+        folder = get_object_or_404(Folder.objects.filter(owner=request.user), pk=folder_id)
+        files = list(StoredFile.objects.filter(owner=request.user).select_related("folder").filter(folder=folder).order_by("position", "id"))
         archive_name = f"{sanitize_filename(folder.name)}.zip"
         use_folders = False
 
@@ -545,7 +473,7 @@ def files_archive(request):
 # ---------------------------------------------------------------------------
 @api_view(["GET"])
 def file_link(request, pk: int):
-    file = get_object_or_404(StoredFile, pk=pk)
+    file = get_object_or_404(StoredFile.objects.filter(owner=request.user), pk=pk)
     disposition = request.query_params.get("disposition", "inline")
     return Response(signed_link(file, request, disposition))
 
@@ -553,7 +481,7 @@ def file_link(request, pk: int):
 @api_view(["GET", "PUT"])
 @parser_classes([JSONParser, MultiPartParser, FormParser])
 def file_content(request, pk: int):
-    file = get_object_or_404(StoredFile.objects.select_related("folder"), pk=pk)
+    file = get_object_or_404(StoredFile.objects.filter(owner=request.user).select_related("folder"), pk=pk)
     storage = get_storage()
     old_key = file.storage_key
 
@@ -645,7 +573,7 @@ def file_content(request, pk: int):
 
 @api_view(["POST"])
 def file_export_pdf(request, pk: int):
-    file = get_object_or_404(StoredFile.objects.select_related("folder"), pk=pk)
+    file = get_object_or_404(StoredFile.objects.filter(owner=request.user).select_related("folder"), pk=pk)
     if file.kind not in {KIND_DOC, KIND_TEXT}:
         raise ValidationError({"detail": "Only documents, Markdown and text files can be exported to PDF."})
     fmt = str(request.data.get("format") or "").lower()
@@ -668,8 +596,8 @@ def file_export_pdf(request, pk: int):
         logger.exception("PDF export failed")
         return Response({"detail": f"PDF export failed: {exc}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-    export_name = _unique_name(file.folder_id, f"{title}.pdf")
-    created = _store_blob(export_name, KIND_PDF, pdf_bytes, file.folder, mime_type="application/pdf")
+    export_name = _unique_name(request, file.folder_id, f"{title}.pdf")
+    created = _store_blob(request, export_name, KIND_PDF, pdf_bytes, file.folder, mime_type="application/pdf")
     return Response(
         {
             "file": _serialize(created),
@@ -682,7 +610,7 @@ def file_export_pdf(request, pk: int):
 @api_view(["POST"])
 def file_convert_to_docx(request, pk: int):
     """Convert a PDF into an editable Word (.docx) file saved in the same folder."""
-    file = get_object_or_404(StoredFile.objects.select_related("folder"), pk=pk)
+    file = get_object_or_404(StoredFile.objects.filter(owner=request.user).select_related("folder"), pk=pk)
     if file.kind != KIND_PDF:
         raise ValidationError({"detail": "Only PDF files can be converted to Word documents."})
 
@@ -696,8 +624,8 @@ def file_convert_to_docx(request, pk: int):
         logger.exception("PDF -> DOCX conversion failed")
         return Response({"detail": f"Conversion failed: {exc}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-    out_name = _unique_name(file.folder_id, f"{title}.docx")
-    created = _store_blob(out_name, KIND_DOC, docx_bytes, file.folder, mime_type=mime_for_name(out_name))
+    out_name = _unique_name(request, file.folder_id, f"{title}.docx")
+    created = _store_blob(request, out_name, KIND_DOC, docx_bytes, file.folder, mime_type=mime_for_name(out_name))
     return Response(
         {
             "file": _serialize(created),
@@ -727,7 +655,7 @@ def tool_compress(request):
     if target_bytes < 1024:
         raise ValidationError({"target_bytes": "Target size must be at least 1 KB."})
 
-    file = get_object_or_404(StoredFile.objects.select_related("folder"), pk=file_id)
+    file = get_object_or_404(StoredFile.objects.filter(owner=request.user).select_related("folder"), pk=file_id)
     if file.kind not in {KIND_IMAGE, KIND_PDF}:
         raise ValidationError({"file_id": "Only images and PDFs can be compressed."})
     if target_bytes >= file.size:
@@ -753,8 +681,8 @@ def tool_compress(request):
         out_kind, out_mime = KIND_PDF, "application/pdf"
         base_name = f"{stem}-compressed.pdf"
 
-    name = _unique_name(file.folder_id, base_name)
-    created = _store_blob(name, out_kind, result, file.folder, mime_type=out_mime)
+    name = _unique_name(request, file.folder_id, base_name)
+    created = _store_blob(request, name, out_kind, result, file.folder, mime_type=out_mime)
     return Response(
         {
             "file": _serialize(created),
@@ -780,8 +708,8 @@ def _parse_ids(raw) -> list[int]:
     return ids
 
 
-def _fetch_ordered(ids: list[int], expected_kind: str) -> list[StoredFile]:
-    found = StoredFile.objects.filter(pk__in=ids).select_related("folder")
+def _fetch_ordered(request, ids: list[int], expected_kind: str) -> list[StoredFile]:
+    found = StoredFile.objects.filter(owner=request.user, pk__in=ids).select_related("folder")
     by_id = {item.pk: item for item in found}
     if len(by_id) != len(ids):
         raise ValidationError({"file_ids": "One or more files no longer exist."})
@@ -808,11 +736,11 @@ def tool_images_to_pdf(request):
         raise ValidationError({"file_ids": "Choose at least one image."})
     if len(ids) > 80:
         raise ValidationError({"file_ids": "Please combine 80 images or fewer at a time."})
-    images = _fetch_ordered(ids, KIND_IMAGE)
+    images = _fetch_ordered(request, ids, KIND_IMAGE)
     page_size = str(request.data.get("page_size") or "fit").lower()
     if page_size not in {"fit", "a4"}:
         raise ValidationError({"page_size": "Page size must be 'fit' or 'a4'."})
-    folder = _resolve_folder(request.data.get("folder"))
+    folder = _resolve_folder(request, request.data.get("folder"))
     name = _safe_pdf_name(request.data.get("name"), "Images.pdf")
 
     storage = get_storage()
@@ -822,7 +750,7 @@ def tool_images_to_pdf(request):
     except (ImageToolError, FileNotFoundError) as exc:
         raise ValidationError({"detail": str(exc)}) from exc
 
-    created = _store_blob(_unique_name(folder.pk if folder else None, name), KIND_PDF, pdf_bytes, folder, "application/pdf")
+    created = _store_blob(request, _unique_name(request, folder.pk if folder else None, name), KIND_PDF, pdf_bytes, folder, "application/pdf")
     return Response(
         {"file": _serialize(created), "download": signed_link(created, request, "attachment")},
         status=status.HTTP_201_CREATED,
@@ -836,8 +764,8 @@ def tool_merge_pdfs(request):
         raise ValidationError({"file_ids": "Choose at least two PDFs to merge."})
     if len(ids) > 40:
         raise ValidationError({"file_ids": "Please merge 40 PDFs or fewer at a time."})
-    files = _fetch_ordered(ids, KIND_PDF)
-    folder = _resolve_folder(request.data.get("folder"))
+    files = _fetch_ordered(request, ids, KIND_PDF)
+    folder = _resolve_folder(request, request.data.get("folder"))
     name = _safe_pdf_name(request.data.get("name"), "Merged.pdf")
 
     storage = get_storage()
@@ -847,7 +775,7 @@ def tool_merge_pdfs(request):
     except (PdfToolError, FileNotFoundError) as exc:
         raise ValidationError({"detail": str(exc)}) from exc
 
-    created = _store_blob(_unique_name(folder.pk if folder else None, name), KIND_PDF, merged, folder, "application/pdf")
+    created = _store_blob(request, _unique_name(request, folder.pk if folder else None, name), KIND_PDF, merged, folder, "application/pdf")
     return Response(
         {"file": _serialize(created), "download": signed_link(created, request, "attachment")},
         status=status.HTTP_201_CREATED,
@@ -859,16 +787,16 @@ def tool_merge_pdfs(request):
 # ---------------------------------------------------------------------------
 @api_view(["GET"])
 def stats_view(request):
-    aggregate = StoredFile.objects.aggregate(total_files=Count("id"), total_size=Sum("size"), last_updated=Max("updated_at"))
+    aggregate = StoredFile.objects.filter(owner=request.user).aggregate(total_files=Count("id"), total_size=Sum("size"), last_updated=Max("updated_at"))
     by_kind = {kind: {"count": 0, "size": 0} for kind in (KIND_DOC, KIND_TEXT, KIND_PDF, KIND_IMAGE)}
-    for row in StoredFile.objects.values("kind").annotate(count=Count("id"), size=Sum("size")):
+    for row in StoredFile.objects.filter(owner=request.user).values("kind").annotate(count=Count("id"), size=Sum("size")):
         by_kind[row["kind"]] = {"count": row["count"], "size": row["size"] or 0}
     return Response(
         {
             "total_files": aggregate["total_files"] or 0,
             "total_size": aggregate["total_size"] or 0,
             "last_updated": aggregate["last_updated"],
-            "folders": Folder.objects.count(),
+            "folders": Folder.objects.filter(owner=request.user).count(),
             "by_kind": by_kind,
             "storage_backend": settings.STORAGE_BACKEND,
             "max_upload_bytes": settings.MAX_UPLOAD_BYTES,

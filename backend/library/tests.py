@@ -25,11 +25,9 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
 
-from .models import Folder, StoredFile
+from .models import Folder, GoogleIdentity, StoredFile
 from .services import pdf_tools
 from .storage import reset_storage_cache
-
-OWNER_PASSWORD = "Test-Passw0rd!2026"
 
 
 def make_pdf(pages: int = 1) -> bytes:
@@ -65,6 +63,9 @@ class ApiTestCase(TestCase):
     def setUp(self):
         self.media_dir = tempfile.mkdtemp(prefix="aio-test-media-")
         self.settings_override = override_settings(
+            OWNER_USERNAME="owner",
+            GOOGLE_CLIENT_ID="test.apps.googleusercontent.com",
+            GOOGLE_OWNER_EMAIL="owner@gmail.com",
             PRIVATE_MEDIA_ROOT=self.media_dir,
             STORAGE_BACKEND="local",
             FILE_LINK_TTL_SECONDS=300,
@@ -72,7 +73,8 @@ class ApiTestCase(TestCase):
         self.settings_override.enable()
         reset_storage_cache()
         cache.clear()
-        self.owner = User.objects.create_user(username="owner", password=OWNER_PASSWORD)
+        self.owner = User.objects.create_user(username="owner")
+        GoogleIdentity.objects.create(owner=self.owner, email="owner@gmail.com", subject="owner-id")
         self.client = Client()
         self.other_client = Client()
 
@@ -83,16 +85,9 @@ class ApiTestCase(TestCase):
         cache.clear()
 
     # helpers ---------------------------------------------------------------
-    def login(self, client: Client | None = None, remote_addr: str = "127.0.0.1") -> Client:
-        client = client or self.client
-        response = client.post(
-            reverse("auth-login"),
-            data=json.dumps({"password": OWNER_PASSWORD}),
-            content_type="application/json",
-            REMOTE_ADDR=remote_addr,
-        )
-        self.assertEqual(response.status_code, 200, response.content)
-        return client
+    def login(self):
+        self.client.force_login(self.owner)
+        return self.client
 
     def upload(self, name: str, content: bytes, folder=None, client: Client | None = None):
         client = client or self.client
@@ -123,37 +118,12 @@ class AuthTests(ApiTestCase):
 
     def test_login_and_logout(self):
         client = self.login()
-        self.assertEqual(client.get(reverse("auth-me")).json()["username"], "owner")
+        self.assertEqual(client.get(reverse("auth-me")).json()["username"], "owner@gmail.com")
 
         logout_response = client.post(reverse("auth-logout"))
         self.assertEqual(logout_response.status_code, 200)
         self.assertFalse(client.get(reverse("auth-me")).json()["authenticated"])
         self.assertEqual(client.get(reverse("file-list")).status_code, 403)
-
-    def test_wrong_password_is_rejected_and_throttled(self):
-        for attempt in range(8):
-            response = self.client.post(
-                reverse("auth-login"),
-                data=json.dumps({"password": "wrong"}),
-                content_type="application/json",
-            )
-            self.assertEqual(response.status_code, 401, attempt)
-        throttled = self.client.post(
-            reverse("auth-login"),
-            data=json.dumps({"password": OWNER_PASSWORD}),
-            content_type="application/json",
-        )
-        self.assertEqual(throttled.status_code, 429)
-        # A different client address is not affected.
-        self.login(self.other_client, remote_addr="10.0.0.2")
-
-    def test_empty_password_is_a_bad_request(self):
-        response = self.client.post(
-            reverse("auth-login"),
-            data=json.dumps({"password": ""}),
-            content_type="application/json",
-        )
-        self.assertEqual(response.status_code, 400)
 
 
 class LibraryTests(ApiTestCase):
@@ -316,14 +286,15 @@ class SignedLinkTests(ApiTestCase):
         self.login()
         self.file = self.upload_ok("letter.txt", b"private contents")
 
-    def test_signed_link_downloads_without_session(self):
+    def test_signed_link_requires_owner_session(self):
         link = self.client.get(reverse("file-link", args=[self.file["id"]]), {"disposition": "inline"}).json()
         self.assertEqual(link["backend"], "local")
         self.assertIn("/api/blob/?token=", link["url"])
         self.assertEqual(link["disposition"], "inline")
 
-        anonymous = Client()
-        response = anonymous.get(link["url"].replace("http://testserver", ""))
+        path = link["url"].replace("http://testserver", "")
+        self.assertEqual(Client().get(path).status_code, 403)
+        response = self.client.get(path)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(b"".join(response.streaming_content), b"private contents")
         self.assertIn("inline", response["Content-Disposition"])
@@ -332,7 +303,7 @@ class SignedLinkTests(ApiTestCase):
         self.assertIn("no-store", response["Cache-Control"])
 
         attachment = self.client.get(reverse("file-link", args=[self.file["id"]]), {"disposition": "attachment"}).json()
-        response = anonymous.get(attachment["url"].replace("http://testserver", ""))
+        response = self.client.get(attachment["url"].replace("http://testserver", ""))
         self.assertIn("attachment", response["Content-Disposition"])
 
     def test_tampered_and_expired_tokens_are_rejected(self):
@@ -534,7 +505,7 @@ class ToolTests(ApiTestCase):
         Image.new("RGB", (150, 220), (200, 80, 60)).save(jpeg_buffer, format="JPEG")
         two = self.upload_ok("two.jpg", jpeg_buffer.getvalue())
 
-        folder = Folder.objects.create(name="Scans", position=0)
+        folder = Folder.objects.create(owner=self.owner, name="Scans", position=0)
         response = self.client.post(
             reverse("tool-images-to-pdf"),
             data=json.dumps(

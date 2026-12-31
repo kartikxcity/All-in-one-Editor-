@@ -1,11 +1,13 @@
 from django.urls import path
 
-from . import views
+from . import google_access, views
 
 urlpatterns = [
-    path("auth/me/", views.auth_me, name="auth-me"),
-    path("auth/login/", views.auth_login, name="auth-login"),
-    path("auth/logout/", views.auth_logout, name="auth-logout"),
+    path("auth/me/", google_access.auth_me, name="auth-me"),
+    path("auth/google/", google_access.auth_google, name="auth-google"),
+    path("auth/logout/", google_access.auth_logout, name="auth-logout"),
+    path("auth/access/", google_access.access_list, name="access-list"),
+    path("auth/access/<int:pk>/", google_access.revoke_access, name="revoke-access"),
     path("blob/", views.blob_view, name="blob"),
     path("stats/", views.stats_view, name="stats"),
     path("folders/", views.folder_list_create, name="folder-list"),

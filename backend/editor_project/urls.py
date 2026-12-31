@@ -1,7 +1,6 @@
 from django.conf import settings
 from django.http import HttpResponse
 from django.urls import include, path, re_path
-from django.views.static import serve
 
 
 def spa_index(request):
@@ -20,6 +19,5 @@ def spa_index(request):
 
 urlpatterns = [
     path("api/", include("library.urls")),
-    re_path(r"^static/(?P<path>.*)$", serve, {"document_root": settings.FRONTEND_DIST}),
     re_path(r"^(?!api/|static/).*$", spa_index),
 ]

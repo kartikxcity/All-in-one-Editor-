@@ -25,7 +25,7 @@ class FolderSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Folder name cannot be empty.")
         if len(value) > 80:
             raise serializers.ValidationError("Folder name must be 80 characters or fewer.")
-        qs = Folder.objects.filter(name__iexact=value)
+        qs = Folder.objects.filter(owner=self.context["request"].user, name__iexact=value)
         if self.instance:
             qs = qs.exclude(pk=self.instance.pk)
         if qs.exists():

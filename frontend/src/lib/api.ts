@@ -86,7 +86,7 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   const data = contentType.includes('application/json') ? await response.json() : await response.text();
 
   if (!response.ok) {
-    if (response.status === 401 && !skipAuthEvent) {
+    if (!skipAuthEvent && (response.status === 401 || (response.status === 403 && data?.detail === 'Authentication credentials were not provided.'))) {
       window.dispatchEvent(new CustomEvent('aio:unauthorized'));
     }
     throw new ApiError(extractDetail(data, `Request failed (${response.status}).`), response.status, data);
@@ -109,8 +109,10 @@ export async function fetchMe(): Promise<AuthState> {
   return apiFetch<AuthState>('/api/auth/me/', { skipAuthEvent: true });
 }
 
-export async function loginWithPassword(password: string): Promise<{ authenticated: boolean; username: string }> {
-  return apiFetch('/api/auth/login/', { method: 'POST', body: { password }, skipAuthEvent: true });
+export function loginWithGoogle(credential: string) {
+  return apiFetch<AuthState>('/api/auth/google/', {
+    method: 'POST', body: { credential }, skipAuthEvent: true,
+  });
 }
 
 export async function logout(): Promise<void> {
@@ -241,9 +243,9 @@ export const mergePdfs = (fileIds: number[], name: string, folder: number | null
 export async function fetchBlobFromUrl(url: string): Promise<Blob> {
   let response: Response;
   try {
-    response = await fetch(url, { credentials: 'omit' });
+    response = await fetch(url, { credentials: 'same-origin' });
   } catch {
-    throw new ApiError('Could not download the file from storage. If you use R2, check the bucket CORS settings.', 0);
+    throw new ApiError('Could not download the file. Check your connection and try again.', 0);
   }
   if (!response.ok) {
     throw new ApiError(`The signed link could not be used (${response.status}). Try reopening the file.`, response.status);

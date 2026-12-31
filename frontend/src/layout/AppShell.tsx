@@ -18,6 +18,7 @@ import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { Logo } from '../components/Logo';
+import { ManageAccess } from '../components/ManageAccess';
 import { formatBytes } from '../lib/format';
 
 function ThemeButton({ className }: { className?: string }) {
@@ -36,7 +37,7 @@ function ThemeButton({ className }: { className?: string }) {
 }
 
 function Sidebar() {
-  const { user, logout } = useAuth();
+  const { user, logout, isOwner } = useAuth();
   const { folders, stats } = useWorkspace();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -161,13 +162,14 @@ function Sidebar() {
         </p>
       </div>
 
+      {isOwner && <ManageAccess />}
       <div className="flex items-center gap-2 border-t border-line px-4 py-3.5">
         <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-brand text-xs font-extrabold text-brand-fg">
           {(user || 'O').slice(0, 1).toUpperCase()}
         </div>
         <div className="min-w-0 flex-1 leading-tight">
-          <p className="truncate text-sm font-bold text-ink">{user || 'Owner'}</p>
-          <p className="text-[11px] text-faint">Private owner</p>
+          <p className="truncate text-sm font-bold text-ink" title={user || undefined}>{user}</p>
+          <p className="text-[11px] text-faint">{isOwner ? 'Owner' : 'Private library'}</p>
         </div>
         <ThemeButton className="h-9 w-9" />
         <button type="button" onClick={handleLogout} className="icon-btn h-9 w-9" aria-label="Lock workspace" title="Lock workspace">
@@ -179,7 +181,7 @@ function Sidebar() {
 }
 
 function MobileChrome() {
-  const { logout } = useAuth();
+  const { logout, isOwner } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -190,6 +192,7 @@ function MobileChrome() {
           <Logo />
         </Link>
         <div className="flex items-center gap-0.5">
+          {isOwner && <ManageAccess compact />}
           <ThemeButton />
           <button
             type="button"

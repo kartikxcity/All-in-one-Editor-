@@ -1,11 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { fetchMe, loginWithPassword, logout as apiLogout } from '../lib/api';
+import { fetchMe, loginWithGoogle, logout as apiLogout } from '../lib/api';
 
 interface AuthContextValue {
   user: string | null;
   loading: boolean;
   storageBackend: string;
-  login: (password: string) => Promise<void>;
+  isOwner: boolean;
+  googleLogin: (credential: string) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -13,6 +14,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<string | null>(null);
+  const [isOwner, setIsOwner] = useState(false);
   const [loading, setLoading] = useState(true);
   const [storageBackend, setStorageBackend] = useState('local');
 
@@ -21,7 +23,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     fetchMe()
       .then((state) => {
         if (!active) return;
-        setUser(state.authenticated ? state.username || 'owner' : null);
+        setUser(state.authenticated ? state.username : null);
+        setIsOwner(state.is_owner);
         setStorageBackend(state.storage_backend || 'local');
       })
       .catch(() => {
@@ -41,9 +44,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('aio:unauthorized', onUnauthorized);
   }, []);
 
-  const login = useCallback(async (password: string) => {
-    const result = await loginWithPassword(password);
-    setUser(result.username || 'owner');
+  const googleLogin = useCallback(async (credential: string) => {
+    const result = await loginWithGoogle(credential);
+    setUser(result.username);
+    setIsOwner(result.is_owner);
+    setStorageBackend(result.storage_backend);
   }, []);
 
   const logout = useCallback(async () => {
@@ -55,8 +60,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ user, loading, storageBackend, login, logout }),
-    [user, loading, storageBackend, login, logout],
+    () => ({ user, loading, storageBackend, isOwner, googleLogin, logout }),
+    [user, loading, storageBackend, isOwner, googleLogin, logout],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

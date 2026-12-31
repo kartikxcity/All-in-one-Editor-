@@ -50,6 +50,7 @@ export interface SignedLink {
 }
 
 export interface AuthState {
+  is_owner: boolean;
   authenticated: boolean;
   username: string | null;
   storage_backend: string;

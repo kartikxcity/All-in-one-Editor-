@@ -6,6 +6,7 @@ import posixpath
 import re
 import unicodedata
 
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -79,7 +80,14 @@ def sanitize_filename(name: str, fallback: str = "untitled") -> str:
     return name
 
 
+class GoogleIdentity(models.Model):
+    owner = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    email = models.EmailField(unique=True, null=True)  # Unset only for a legacy owner.
+    subject = models.CharField(max_length=255, unique=True, null=True)  # Bound on first login.
+
+
 class Folder(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     name = models.CharField(max_length=80)
     position = models.IntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -93,6 +101,7 @@ class Folder(models.Model):
 
 
 class StoredFile(models.Model):
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     folder = models.ForeignKey(
         Folder,
         null=True,
