@@ -1,0 +1,10 @@
+Django>=6.0,<6.1
+djangorestframework>=3.17,<3.18
+pillow>=11.0
+pypdf>=6.0
+reportlab>=4.4
+python-docx>=1.2
+markdown>=3.8
+beautifulsoup4>=4.13
+boto3>=1.35
+python-dotenv>=1.0
